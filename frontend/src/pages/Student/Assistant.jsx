@@ -38,6 +38,14 @@ export default function Assistant() {
       
       const data = await res.json();
       
+      if (data.action === 'ADD_TO_CART' && data.product) {
+        // Handle cart integration
+        const qty = data.quantity || 1;
+        for (let i = 0; i < qty; i++) {
+          addToCart(data.product);
+        }
+      }
+      
       setMessages(prev => [...prev, { 
           role: 'bot', 
           text: data.reply || "I couldn't quite understand that, but here are some options:", 

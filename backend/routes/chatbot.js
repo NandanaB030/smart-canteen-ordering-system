@@ -37,9 +37,134 @@ router.post('/ask', async (req, res) => {
 
         const lowerMsg = message.toLowerCase().trim();
         
+        // Tokenize user message into words
+        const words = lowerMsg.replace(/[^a-z0-9\s]/g, '').split(/\s+/).filter(w => w.length > 0);
+
         // Fetch LIVE Data to ensure we capture all products and their newly added tags
         const allProducts = await Product.find({ status: 'Available', quantity: { $gt: 0 } });
+        const soldOutProducts = await Product.find({ $or: [{status: 'Sold Out'}, {quantity: 0}] });
+        const allKnownProducts = [...allProducts, ...soldOutProducts];
         
+        // -------------------------------------------------------------
+        // Step 0: Command-Based Auto Add to Cart (BEFORE normal logic)
+        // -------------------------------------------------------------
+        // command detection
+        const commandKeywords = ['buy', 'order', 'get'];
+        let isCommand = false;
+        let commandQty = 1;
+        let itemQueryWords = [];
+
+        if (words.length > 1) {
+            const firstWord = words[0];
+            let matchedCmd = commandKeywords.find(cmd => levenshtein(firstWord, cmd) <= 1);
+            
+            if (matchedCmd) {
+                isCommand = true;
+                let startIndex = 1;
+                
+                // item extraction with optional quantity
+                if (/^\d+$/.test(words[1])) {
+                    commandQty = parseInt(words[1], 10);
+                    startIndex = 2;
+                }
+                
+                itemQueryWords = words.slice(startIndex);
+            }
+        }
+
+        if (isCommand && itemQueryWords.length > 0) {
+            const itemQuery = itemQueryWords.join(' ');
+            
+            // Never use fallback recommendation logic inside order flow
+            let exactMatches = [];
+            let fuzzyMatches = [];
+            
+            for (let product of allKnownProducts) {
+                const normName = product.name.toLowerCase().replace(/[^a-z0-9\s]/g, '').replace(/\s+/g, ' ').trim();
+                
+                // Exact Match
+                if (normName === itemQuery) {
+                    exactMatches.push(product);
+                    continue; // Skip fuzzy check if exact match
+                }
+                
+                // Partial Match (Word boundary)
+                const wordBoundaryRegex = new RegExp('\\b' + itemQuery + '\\b');
+                if (wordBoundaryRegex.test(normName)) {
+                    exactMatches.push(product);
+                    continue;
+                }
+                
+                // Strong Fuzzy Match
+                const dist = levenshtein(normName, itemQuery);
+                const maxDist = Math.min(2, Math.max(1, Math.floor(itemQuery.length / 5)));
+                if (dist <= maxDist) {
+                    fuzzyMatches.push(product);
+                } else {
+                    // Try to match each word in itemQuery to a word in normName
+                    const prodWords = normName.split(/\s+/);
+                    let allWordsMatched = true;
+                    for (let iw of itemQueryWords) {
+                        if (iw.length <= 2) continue; // skip very short words
+                        let wordMatched = false;
+                        for (let pw of prodWords) {
+                            if (levenshtein(pw, iw) <= 1) { // strict 1 typo per word
+                                wordMatched = true;
+                                break;
+                            }
+                        }
+                        if (!wordMatched) {
+                            allWordsMatched = false;
+                            break;
+                        }
+                    }
+                    const significantWords = itemQueryWords.filter(w => w.length > 2);
+                    if (allWordsMatched && significantWords.length > 0) {
+                        fuzzyMatches.push(product);
+                    }
+                }
+            }
+            
+            // Combine matches: Prefer exact matches over fuzzy
+            let candidates = exactMatches.length > 0 ? exactMatches : fuzzyMatches;
+            
+            // Deduplicate candidates by ID
+            let uniqueCandidates = [];
+            let seenIds = new Set();
+            for (let c of candidates) {
+                let idStr = c._id.toString();
+                if (!seenIds.has(idStr)) {
+                    seenIds.add(idStr);
+                    uniqueCandidates.push(c);
+                }
+            }
+
+            if (uniqueCandidates.length === 1) {
+                let matchedProduct = uniqueCandidates[0];
+                if (matchedProduct.status === 'Sold Out' || matchedProduct.quantity === 0) {
+                    return res.json({ reply: `Sorry, ${matchedProduct.name} is currently out of stock`, recommendations: [] });
+                }
+                
+                return res.json({ 
+                    action: 'ADD_TO_CART',
+                    product: matchedProduct,
+                    quantity: commandQty,
+                    reply: `${matchedProduct.name} has been added to your cart`,
+                    recommendations: []
+                });
+            } else if (uniqueCandidates.length > 1) {
+                return res.json({ 
+                    reply: `I found multiple items matching "${itemQuery}". Please choose one:`, 
+                    recommendations: uniqueCandidates 
+                });
+            } else {
+                return res.json({ 
+                    reply: `Sorry, I couldn't find that item in the menu. Please try again or choose from available items.`, 
+                    recommendations: [] 
+                });
+            }
+        }
+
         // -------------------------------------------------------------
         // Step 1: Normalization Layer & Synonym Mapping
         // -------------------------------------------------------------
@@ -71,9 +196,6 @@ router.post('/ask', async (req, res) => {
         const possibleTags = Array.from(liveTags);
         const dynamicCategories = Array.from(liveCategories);
 
-        // Tokenize user message into words
-        const words = lowerMsg.replace(/[^a-z0-9\s]/g, '').split(/\s+/).filter(w => w.length > 0);
-        
         // Dynamic fuzzy match helper
         const isFuzzyMatch = (w1, w2) => {
             const dist = levenshtein(w1, w2);
@@ -138,7 +260,6 @@ router.post('/ask', async (req, res) => {
         }
 
         // Intercept: Exact match on sold out items
-        const soldOutProducts = await Product.find({ $or: [{status: 'Sold Out'}, {quantity: 0}] });
         let soldOutExact = soldOutProducts.find(p => p.name.toLowerCase() === potentialItemStr || lowerMsg.includes(p.name.toLowerCase()));
         if (soldOutExact) {
             return res.json({ reply: `No, ${soldOutExact.name} is currently not available.`, recommendations: [] });

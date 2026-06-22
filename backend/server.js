@@ -32,8 +32,25 @@ app.use('/api/chatbot', require('./routes/chatbot'));
 const initDB = async () => {
   const uri = process.env.MONGO_URI;
 
-  await mongoose.connect(uri);
-  console.log(`Connected to persistent MongoDB`);
+  try {
+    await mongoose.connect(uri, { serverSelectionTimeoutMS: 5000 });
+    console.log(`Connected to persistent MongoDB`);
+  } catch (err) {
+    console.warn(`Failed to connect to configured MONGO_URI: ${err.message}`);
+    console.log('Attempting connection to local MongoDB (mongodb://127.0.0.1:27017/canteen)...');
+    try {
+      await mongoose.connect('mongodb://127.0.0.1:27017/canteen', { serverSelectionTimeoutMS: 5000 });
+      console.log(`Connected to local MongoDB`);
+    } catch (localErr) {
+      console.error(`Failed to connect to local MongoDB: ${localErr.message}`);
+      console.log('Attempting connection to In-Memory MongoDB Server...');
+      const { MongoMemoryServer } = require('mongodb-memory-server');
+      const mongoServer = await MongoMemoryServer.create();
+      const mongoUri = mongoServer.getUri();
+      await mongoose.connect(mongoUri);
+      console.log(`Connected to In-Memory MongoDB Server`);
+    }
+  }
 
   // Seed Data: Products
   const Product = require('./models/Product');
